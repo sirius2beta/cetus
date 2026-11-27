@@ -44,6 +44,13 @@ class SeagrassDetect():
         self.cap_send = None
         self.video_pipeline = ""
         self.device_id = -1
+
+        # **照片存取路徑定義
+        self.base_folder_path = f"/home/sirius2beta/GPlayerLogNew/snapshot/seagrass"
+        self.base_directory = os.path.expanduser(self.base_folder_path)
+        os.makedirs(self.base_directory, exist_ok=True)
+
+        # 取得作業系統資訊
         try:
             cmd = " grep '^VERSION_CODENAME=' /etc/os-release"
             returned_value = subprocess.check_output(cmd,shell=True,stderr=subprocess.DEVNULL).replace(b'\t',b'').decode("utf-8")
@@ -58,9 +65,7 @@ class SeagrassDetect():
             'focal': 'video/x-raw,format=I420 ! nvvideoconvert ! video/x-raw(memory:NVMM) ! nvv4l2h264enc'
         }.get(self.os, None)
         
-        self.base_folder_path = f"/home/sirius2beta/GPlayerLogNew/snapshot/seagrass"
-        self.base_directory = os.path.expanduser(self.base_folder_path)
-        os.makedirs(self.base_directory, exist_ok=True)
+        
 
         # 找出所有 seagrass_xxxxx 資料夾
         existing_folders = [f for f in os.listdir(self.base_directory) if f.startswith("seagrass_")]
@@ -168,8 +173,13 @@ class SeagrassDetect():
         try:
             self.load_model()
         except Exception as e:
+            self.ready = False
+            self.model = None
             print(f"SeagrassDetect: Failed to load model: {e}")
-            return
+            # cetus_launch.py respawns this process after one second.  Ending
+            # the process, rather than retrying in place, creates a fresh CUDA
+            # context after an NvMap/CUDA allocator failure.
+            raise RuntimeError('SeagrassDetect model startup failed') from e
         threading.Thread(target=self.detectTask, daemon=True).start()
         print(" [O] SeagrassDetect initialized")
 

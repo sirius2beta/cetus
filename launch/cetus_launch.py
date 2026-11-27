@@ -84,7 +84,7 @@ def generate_launch_description():
             executable='seagrassdetect',
             name='seagrassdetect',
             respawn=True,
-            respawn_delay=3.0,
+            respawn_delay=1.0,
             output='screen',
             emulate_tty=True,
         ),

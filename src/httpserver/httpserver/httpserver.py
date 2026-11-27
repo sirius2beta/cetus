@@ -24,6 +24,12 @@ CORS(app)
 BASE_DIR = "/home/sirius2beta/GPlayerLogNew/snapshot/seagrass"
 LOG_DIR = "/home/sirius2beta/GPlayerLogNew"
 REPLAY_ROW_LOCK = threading.Lock()
+LIVE_IMAGE_LOCK = threading.Lock()
+LATEST_DB_PATH_LOCK = threading.Lock()
+# Only these paths are retained.  Historical image names are never cached.
+LIVE_IMAGE_NAME = None
+LIVE_LAST_IMAGE_PATH = {False: None, True: None}
+LATEST_DB_PATH = None
 
 
 @app.after_request
@@ -46,6 +52,11 @@ def get_latest_db_path():
     if replay_log:
         return replay_log
 
+    with LATEST_DB_PATH_LOCK:
+        published_path = LATEST_DB_PATH
+    if published_path and os.path.isfile(published_path):
+        return published_path
+
     if not os.path.exists(LOG_DIR): return None
     db_files = [f for f in os.listdir(LOG_DIR) if f.startswith("log_") and f.endswith(".db")]
     if not db_files: return None
@@ -57,10 +68,40 @@ def get_latest_db_path():
     latest_file = max(indices, key=lambda x: x[0])[1]
     return os.path.join(LOG_DIR, latest_file)
 
+def get_latest_live_image_name():
+    """Get a startup image hint from the log database, not the photo tree."""
+    db_path = get_latest_db_path()
+    if not db_path:
+        return None
+    try:
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT seagrass_image_name FROM logs "
+                "WHERE seagrass_image_name IS NOT NULL "
+                "AND TRIM(seagrass_image_name) != '' "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        # Older log files may not have the image-name column.
+        return None
+
 def get_newest_file(paths):
     """Return the newest regular file from an iterable, or None."""
     files = [path for path in paths if os.path.isfile(path)]
     return max(files, key=os.path.getmtime_ns) if files else None
+
+def image_path_from_name(image_name, mask):
+    """Resolve an image name announced by seagrass_detect."""
+    if not isinstance(image_name, str) or not image_name:
+        return None
+    directory, filename = os.path.split(image_name.replace('\\', '/'))
+    if mask and not filename.endswith('_mask.jpg'):
+        stem, extension = os.path.splitext(filename)
+        filename = '{}_mask{}'.format(stem, extension)
+    try:
+        return safe_path_join(BASE_DIR, directory, filename)
+    except ValueError:
+        return None
 
 def send_current_image(path, simulation_fallback=False):
     if not path:
@@ -82,25 +123,21 @@ def get_simulation_image(mask):
         if not image_name:
             row = app.config.get('REPLAY_ROW')
             image_name = row.get('seagrass_image_name') if isinstance(row, dict) else None
-    if not image_name or not isinstance(image_name, str):
-        return None
-    image_name = image_name.replace('\\', '/')
-    directory, filename = os.path.split(image_name)
-    if mask and not filename.endswith('_mask.jpg'):
-        stem, extension = os.path.splitext(filename)
-        filename = '{}_mask{}'.format(stem, extension)
-    try:
-        return safe_path_join(BASE_DIR, directory, filename)
-    except ValueError:
-        return None
+    return image_path_from_name(image_name, mask)
 
 def get_live_image(mask):
-    images = glob.glob(os.path.join(BASE_DIR, '**', '*.jpg'), recursive=True)
-    if mask:
-        images = [path for path in images if os.path.basename(path).endswith('_mask.jpg')]
-    else:
-        images = [path for path in images if not os.path.basename(path).endswith('_mask.jpg')]
-    return get_newest_file(images)
+    """Return a current live image without traversing historical snapshots."""
+    with LIVE_IMAGE_LOCK:
+        image_name = LIVE_IMAGE_NAME
+        previous_path = LIVE_LAST_IMAGE_PATH[mask]
+    path = image_path_from_name(image_name, mask)
+    # Image writing is asynchronous.  Until the announced file is complete,
+    # continue serving the previous completed frame for this endpoint.
+    if path and os.path.isfile(path):
+        with LIVE_IMAGE_LOCK:
+            LIVE_LAST_IMAGE_PATH[mask] = path
+        return path
+    return previous_path if previous_path and os.path.isfile(previous_path) else None
 
 # ==========================================
 # 2. 你原本的所有 Flask Routes (完全保留)
@@ -220,6 +257,23 @@ class LogServerNode(Node):
             self.get_logger().info(
                 'Simulation mode: HTTP server is reading {}.'
                 .format(replay_log))
+        else:
+            db_path_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.latest_db_path_subscriber = self.create_subscription(
+                String, '/log/latest_db_path',
+                self.latest_db_path_callback, db_path_qos)
+            # seagrass_detect publishes just-created frame names here.  This
+            # avoids an O(number of snapshots) directory walk per HTTP call.
+            self.live_image_subscriber = self.create_subscription(
+                String, '/seagrass_detect/img_name', self.live_image_callback, 10)
+            initial_image_name = get_latest_live_image_name()
+            if image_path_from_name(initial_image_name, mask=False):
+                global LIVE_IMAGE_NAME
+                with LIVE_IMAGE_LOCK:
+                    LIVE_IMAGE_NAME = initial_image_name
 
         self.get_logger().info("海草 Log 服務節點已啟動！")
         
@@ -244,6 +298,30 @@ class LogServerNode(Node):
         except (TypeError, ValueError, json.JSONDecodeError) as error:
             self.get_logger().error(
                 'Could not decode simulated replay row: {}'.format(error))
+
+    def live_image_callback(self, msg):
+        """Store only the newest announced live image name."""
+        path = image_path_from_name(msg.data, mask=False)
+        if path is None:
+            self.get_logger().warning('Ignoring unsafe image path: {}'.format(msg.data))
+            return
+        global LIVE_IMAGE_NAME
+        with LIVE_IMAGE_LOCK:
+            LIVE_IMAGE_NAME = msg.data
+
+    def latest_db_path_callback(self, msg):
+        """Accept the current database path announced by log_manager."""
+        path = os.path.abspath(msg.data)
+        try:
+            is_log_path = os.path.commonpath([os.path.abspath(LOG_DIR), path]) == os.path.abspath(LOG_DIR)
+        except ValueError:
+            is_log_path = False
+        if not is_log_path or not os.path.basename(path).startswith('log_') or not path.endswith('.db'):
+            self.get_logger().warning('Ignoring unsafe latest DB path: {}'.format(msg.data))
+            return
+        global LATEST_DB_PATH
+        with LATEST_DB_PATH_LOCK:
+            LATEST_DB_PATH = path
 
     def run_flask(self):
         self.get_logger().info("正在背景啟動 Flask Web 伺服器 (Port: 5000)...")

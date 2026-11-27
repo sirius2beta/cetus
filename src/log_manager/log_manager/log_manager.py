@@ -92,7 +92,16 @@ class LogManager(Node):
         self.kbest_subscriber_ = self.create_subscription(KBestValues, '/sensor/kbest_values', self.kbest_callback, 10)
         self.seagrass_image_subscriber_ = self.create_subscription(String, '/seagrass_detect/img_name', self.seagrass_image_callback, 10)
         self.seagrass_result_subscriber_ = self.create_subscription(Float32, '/seagrass_detect/result', self.seagrass_result_callback, 10)
+        latest_db_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.latest_db_path_publisher = self.create_publisher(
+            String, '/log/latest_db_path', latest_db_qos)
         self.data_logger = DataLogger()
+        self.latest_db_path_publisher.publish(String(data=self.data_logger.log_file))
+        self.get_logger().info(
+            'Publishing current log database path: {}'.format(self.data_logger.log_file))
 
     @staticmethod
     def _number(row, name, default=0):
