@@ -116,6 +116,34 @@ def send_current_image(path, simulation_fallback=False):
         response.headers['X-Image-Source'] = 'simulation-seagrass-log'
     return response
 
+def send_simulation_coverage():
+    """Return a coverage percentage for the current replay row."""
+    with REPLAY_ROW_LOCK:
+        coverage = app.config.get('REPLAY_SEAGRASS_COVERAGE')
+    if coverage is None:
+        return jsonify({"error": "No coverage data for current replay row"}), 404
+    else:
+        return jsonify({"coverage": coverage})
+    
+
+def send_live_coverage():
+    """Return a coverage percentage for the current live image."""
+    db_path = get_latest_db_path()
+    if not db_path:
+        return jsonify({"error": "No log database available"}), 404
+    try:
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT seagrass_coverage_ratio FROM logs "
+                "WHERE seagrass_image_name = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (LIVE_IMAGE_NAME,)).fetchone()
+        if not row or row[0] is None:
+            return jsonify({"error": "No coverage data for current live image"}), 404
+        return jsonify({"coverage": row[0]})
+    except sqlite3.Error as e:
+        return jsonify({"error": f"Database error: {str(e)}"}), 500
+
 def get_simulation_image(mask):
     """Resolve the image named by the current replay database row."""
     with REPLAY_ROW_LOCK:
@@ -226,6 +254,12 @@ def get_latest_mask():
         return send_current_image(get_simulation_image(mask=True), simulation_fallback=True)
     return send_current_image(get_live_image(mask=True))
 
+@app.route('/api/image/latestcoverage', methods=['GET'])
+def get_latest_coverage():
+    if app.config.get('SIMULATION_MODE'):
+        return send_simulation_coverage()
+    return send_live_coverage()
+
 
 # ==========================================
 # 3. 🆕 定義 ROS 2 Node 與啟動邏輯
@@ -247,6 +281,7 @@ class LogServerNode(Node):
             app.config['SIMULATION_MODE'] = True
             app.config['REPLAY_ROW'] = None
             app.config['REPLAY_SEAGRASS_IMAGE_NAME'] = None
+            app.config['REPLAY_SEAGRASS_COVERAGE'] = None
             replay_qos = QoSProfile(
                 depth=1,
                 reliability=ReliabilityPolicy.RELIABLE,
@@ -293,8 +328,10 @@ class LogServerNode(Node):
             with REPLAY_ROW_LOCK:
                 app.config['REPLAY_ROW'] = row
                 image_name = row.get('seagrass_image_name')
+                seagrass_coverage_ratio = row.get('seagrass_coverage_ratio')
                 if isinstance(image_name, str) and image_name.strip():
                     app.config['REPLAY_SEAGRASS_IMAGE_NAME'] = image_name
+                app.config['REPLAY_SEAGRASS_COVERAGE'] = seagrass_coverage_ratio
         except (TypeError, ValueError, json.JSONDecodeError) as error:
             self.get_logger().error(
                 'Could not decode simulated replay row: {}'.format(error))
